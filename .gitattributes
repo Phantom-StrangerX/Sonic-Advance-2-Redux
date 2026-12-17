@@ -23,3 +23,6 @@ Makefile text eol=lf
 
 tools/** linguist-vendored
 scripts/** linguist-vendored
+
+/vita/builder/*.cmd text eol=crlf
+/vita/builder/README.txt text eol=crlf
