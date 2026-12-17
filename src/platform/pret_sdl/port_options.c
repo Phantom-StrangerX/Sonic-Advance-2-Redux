@@ -57,6 +57,16 @@ extern double lastGameTime;
 // folder the first time). Returns NULL when neither place can be written.
 const char *Port_DataFilePath(const char *name, char *out, size_t outSize)
 {
+#ifdef __VITA__
+    // app0: is read-only; everything the game writes lives in ux0:data/sa2redux
+    FILE *vf;
+    snprintf(out, outSize, "ux0:data/sa2redux/%s", name);
+    vf = fopen(out, "ab");
+    if (vf == NULL)
+        return NULL;
+    fclose(vf);
+    return out;
+#else
     char prefFile[1024];
     FILE *f = fopen(name, "r+b");
 
@@ -102,6 +112,7 @@ const char *Port_DataFilePath(const char *name, char *out, size_t outSize)
     fclose(f);
     snprintf(out, outSize, "%s", prefFile);
     return out;
+#endif
 }
 
 static const char *ConfigPath(void)
@@ -375,6 +386,12 @@ static void ResetKeys(void)
     SDL_Keycode d[B_COUNT] = { SDLK_c, SDLK_x, SDLK_RETURN, SDLK_BACKSLASH, SDLK_s, SDLK_d, SDLK_UP, SDLK_DOWN, SDLK_LEFT, SDLK_RIGHT };
     memcpy(sKeyBind, d, sizeof(d));
 }
+
+#ifdef __VITA__
+#define VITA_NAME(pc, vita) vita
+#else
+#define VITA_NAME(pc, vita) pc
+#endif
 
 static void ResetPad(void)
 {
@@ -759,8 +776,10 @@ static void ApplyWindowSize(void)
 {
     if (IsFullscreen())
         return;
+#ifndef __VITA__ // the Vita screen is always 960x544
     SDL_SetWindowSize(sdlWindow, Port_InitialWindowWidth(), Port_InitialWindowHeight());
     SDL_SetWindowPosition(sdlWindow, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+#endif
 }
 
 // Options that were removed from the menus stay at their fixed values
@@ -784,8 +803,10 @@ static void ApplyAll(void)
     if (sdlWindow == NULL || sdlRenderer == NULL)
         return;
 
+#ifndef __VITA__
     if ((bool)gPortOptions.fullscreen != IsFullscreen())
         SDL_SetWindowFullscreen(sdlWindow, gPortOptions.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+#endif
 
     if (sAppliedScale != gPortOptions.windowScale || sAppliedAspect != gPortOptions.aspect) {
         sAppliedScale = gPortOptions.windowScale;
@@ -2393,17 +2414,17 @@ static void FillRect(SDL_Renderer *r, int x, int y, int w, int h, Uint8 cr, Uint
 static const char *PadButtonName(int b)
 {
     switch (b) {
-        case SDL_CONTROLLER_BUTTON_A: return "A";
-        case SDL_CONTROLLER_BUTTON_B: return "B";
-        case SDL_CONTROLLER_BUTTON_X: return "X";
-        case SDL_CONTROLLER_BUTTON_Y: return "Y";
+        case SDL_CONTROLLER_BUTTON_A: return VITA_NAME("A", "CROSS");
+        case SDL_CONTROLLER_BUTTON_B: return VITA_NAME("B", "CIRCLE");
+        case SDL_CONTROLLER_BUTTON_X: return VITA_NAME("X", "SQUARE");
+        case SDL_CONTROLLER_BUTTON_Y: return VITA_NAME("Y", "TRIANGLE");
         case SDL_CONTROLLER_BUTTON_BACK: return "BACK";
         case SDL_CONTROLLER_BUTTON_GUIDE: return "GUIDE";
         case SDL_CONTROLLER_BUTTON_START: return "START";
         case SDL_CONTROLLER_BUTTON_LEFTSTICK: return "L STICK";
         case SDL_CONTROLLER_BUTTON_RIGHTSTICK: return "R STICK";
-        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return "LB";
-        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return "RB";
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return VITA_NAME("LB", "L");
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return VITA_NAME("RB", "R");
         case SDL_CONTROLLER_BUTTON_DPAD_UP: return "D-PAD UP";
         case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return "D-PAD DOWN";
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return "D-PAD LEFT";

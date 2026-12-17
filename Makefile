@@ -61,6 +61,12 @@ else ifeq ($(PLATFORM),sdl_psp)
   PREFIX    := psp-
 else ifeq ($(PLATFORM),ps2)
   PREFIX := mips64r5900el-ps2-elf-
+# PS Vita
+else ifeq ($(PLATFORM),sdl_vita)
+  VITASDK   ?= /usr/local/vitasdk
+  export VITASDK
+  export PATH := $(VITASDK)/bin:$(PATH)
+  PREFIX    := arm-vita-eabi-
 else
 # Native
   ifneq ($(PLATFORM),sdl)
@@ -134,6 +140,10 @@ else ifeq ($(PLATFORM),sdl_psp)
 ROM      := EBOOT.PBP
 ELF      := $(BUILD_NAME).sdl_psp.elf
 MAP      := $(BUILD_NAME).sdl_psp.map
+else ifeq ($(PLATFORM),sdl_vita)
+ROM      := $(BUILD_NAME).vpk
+ELF      := $(BUILD_NAME).sdl_vita.elf
+MAP      := $(BUILD_NAME).sdl_vita.map
 else ifeq ($(PLATFORM),ps2)
 ROM      := $(BUILD_NAME).$(PLATFORM).iso
 ELF      := $(ROM:.iso=.elf)
@@ -181,6 +191,8 @@ endif
 ifeq ($(PLATFORM),gba)
 C_SRCS_IN := $(shell find $(C_SUBDIR) -name "*.c" $(C_SRC_IGNORE_PATHS) -not -path "*/platform/*")
 else ifeq ($(PLATFORM),sdl)
+C_SRCS_IN := $(shell find $(C_SUBDIR) -name "*.c" $(C_SRC_IGNORE_PATHS) -not -path "*/platform/win32/*" -not -path "*/platform/ps2/*")
+else ifeq ($(PLATFORM),sdl_vita)
 C_SRCS_IN := $(shell find $(C_SUBDIR) -name "*.c" $(C_SRC_IGNORE_PATHS) -not -path "*/platform/win32/*" -not -path "*/platform/ps2/*")
 else ifeq ($(PLATFORM),sdl_psp)
 C_SRCS_IN := $(shell find $(C_SUBDIR) -name "*.c" $(C_SRC_IGNORE_PATHS) -not -path "*/platform/win32/*" -not -path "*/platform/ps2/*")
@@ -278,6 +290,10 @@ else
 	else ifeq ($(PLATFORM),sdl_psp)
 		CC1FLAGS += -G0
 		CPPFLAGS += -D PLATFORM_GBA=0 -D PLATFORM_SDL=1 -D PLATFORM_WIN32=0 -D SDL_MAIN_HANDLED -I$(PSPDEV)/psp/include/SDL2 -I$(PSPDEV)/psp/include -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
+	else ifeq ($(PLATFORM),sdl_vita)
+		# the game's structs expect int-sized enums; the Vita ABI default is the smallest type that fits
+		CC1FLAGS += -fno-short-enums -fsigned-char -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
+		CPPFLAGS += -D PLATFORM_GBA=0 -D PLATFORM_SDL=1 -D PLATFORM_WIN32=0 -D SDL_MAIN_HANDLED -D__VITA__ -I$(VITASDK)/arm-vita-eabi/include/SDL2
 	else ifeq ($(PLATFORM),ps2)
 		CC1FLAGS += -G0 -Wno-parentheses-equality -Wno-unused-value -ffast-math
 		CPPFLAGS += -D PLATFORM_GBA=0 -D PLATFORM_SDL=0 -D PLATFORM_WIN32=0 -D_EE -D__PS2__ -I$(PS2SDK)/common/include -I$(PS2SDK)/ee/include -I$(PS2DEV)/gsKit/include -I$(PS2SDK)/ports/include
@@ -348,6 +364,9 @@ else
     CPP := $(CC1) -E
   else ifeq ($(PLATFORM), sdl_psp)
     CPP := $(CC1) -E
+  else ifeq ($(PLATFORM), sdl_vita)
+    CPP := $(CC1) -E
+    ASFLAGS  += -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
   else ifeq ($(PLATFORM), ps2)
     ASFLAGS  += -msingle-float
   endif
@@ -380,6 +399,8 @@ else ifeq ($(PLATFORM),sdl)
     LIBS := $(shell sdl2-config --cflags --libs) $(LIBABGSYSCALL_LIBS) -lm
 else ifeq ($(PLATFORM),sdl_psp)
     LIBS := -L$(PSPDEV)/psp/lib $(LIBABGSYSCALL_LIBS) -L$(PSPSDK)/lib -lSDL2 -lm -lGL -lpspvram -lpspaudio -lpspvfpu -lpspdisplay -lpspgu -lpspge -lpsphprm -lpspctrl -lpsppower -lpspdebug -lpspnet -lpspnet_apctl -Wl,-zmax-page-size=128
+else ifeq ($(PLATFORM),sdl_vita)
+    LIBS := -Wl,-q,-z,nocopyreloc,--no-enum-size-warning $(LIBABGSYSCALL_LIBS) $(shell PKG_CONFIG_LIBDIR=$(VITASDK)/arm-vita-eabi/lib/pkgconfig pkg-config --static --libs sdl2) -lScePower_stub -lpthread -lm
 else ifeq ($(PLATFORM),ps2)
     LIBS := -T$(PS2SDK)/ee/startup/linkfile $(LIBABGSYSCALL_LIBS) -L$(PS2SDK)/common/lib -L$(PS2SDK)/ee/lib -L$(PS2DEV)/gsKit/lib -L$(PS2SDK)/ports/lib -lgskit -ldmakit -lps2_drivers -lmc -lpatches -Wl,-zmax-page-size=128
 else ifeq ($(PLATFORM),sdl_win32)
@@ -494,6 +515,8 @@ sdl: ; @"$(MAKE)" PLATFORM=sdl
 
 sdl_psp: ; @"$(MAKE)" PLATFORM=sdl_psp
 
+sdl_vita: ; @"$(MAKE)" PLATFORM=sdl_vita
+
 ps2: ; @"$(MAKE)" PLATFORM=ps2
 
 tas_sdl: ; @"$(MAKE)" sdl TAS_TESTING=1
@@ -584,6 +607,17 @@ else ifeq ($(PLATFORM),sdl_psp)
 	@psp-strip $< -o $(BUILD_NAME).psp_strip.elf
 	@pack-pbp $@ PARAM.SFO NULL NULL NULL NULL NULL $(BUILD_NAME).psp_strip.elf NULL
 	@-rm -f $(BUILD_NAME).psp_strip.elf
+else ifeq ($(PLATFORM),sdl_vita)
+	@echo Creating $(ROM) from $(ELF)
+	cp $< $(OBJ_DIR)/eboot.stripped.elf
+	$(PREFIX)strip -g $(OBJ_DIR)/eboot.stripped.elf
+	vita-elf-create $(OBJ_DIR)/eboot.stripped.elf $(OBJ_DIR)/eboot.velf
+	vita-make-fself -c $(OBJ_DIR)/eboot.velf $(OBJ_DIR)/eboot.bin
+	vita-mksfoex -s TITLE_ID=SATR00002 -s APP_VER=01.20 'Sonic Advance 2 Redux' $(OBJ_DIR)/param.sfo
+	vita-pack-vpk -s $(OBJ_DIR)/param.sfo -b $(OBJ_DIR)/eboot.bin \
+		-a vita/icon0.png=sce_sys/icon0.png -a vita/pic0.png=sce_sys/pic0.png \
+		-a vita/bg.png=sce_sys/livearea/contents/bg.png -a vita/startup.png=sce_sys/livearea/contents/startup.png \
+		-a vita/template.xml=sce_sys/livearea/contents/template.xml $@
 else ifeq ($(PLATFORM),ps2)
 	@echo Creating $(ROM) from $(ELF)
 	@mkdir -p $(OBJ_DIR)/iso
@@ -592,6 +626,11 @@ else ifeq ($(PLATFORM),ps2)
 	@mkisofs -o $(ROM) $(OBJ_DIR)/iso/
 else
 	$(OBJCOPY) -O pei-x86-64 $< $@
+endif
+
+ifeq ($(PLATFORM),sdl_vita)
+# the renderer is most of the CPU time
+$(C_BUILDDIR)/platform/shared/video/%.o: CXXFLAGS += -O3
 endif
 
 # Build c sources, and ensure alignment

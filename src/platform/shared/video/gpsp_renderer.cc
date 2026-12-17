@@ -104,6 +104,27 @@ extern "C" int gPortSceneGnd; // ground scroll, pixels
 extern "C" int gPortSceneFar; // far layer scroll, quarter pixels
 #include "platform/port_scene.h"
 
+#ifdef __VITA__
+#include <arm_neon.h>
+// Vita: this file is compiled three times, once per CPU core (gpsp_renderer_core1/2.cc include it with
+// GPSP_WORKER set), so every core has its own copy of the static state below. The main copy first walks the
+// 240 lines and records what each one needs (registers, palette, affine position), then all cores draw.
+#ifndef GPSP_WORKER
+#define GPSP_WORKER 0
+#endif
+#define JOB_REGS_SIZE 0x80
+typedef struct {
+    u8 regs[JOB_REGS_SIZE] __attribute__((aligned(16)));
+    ColorRaw *pal;
+    s32 ax[2], ay[2];
+} PortLineJob;
+extern PortLineJob gPortLineJobs[DISPLAY_HEIGHT];
+static u8 *sJobRegs = REG_BASE;
+static ColorRaw *sJobPal = PLTT;
+#define REG_BASE sJobRegs
+#define PLTT     sJobPal
+#endif
+
 #define eswap16(value) (value)
 #define eswap32(value) (value)
 
@@ -114,7 +135,7 @@ extern "C" int gPortSceneFar; // far layer scroll, quarter pixels
 
 #define convert_palette(value) (value & 0x7FFF)
 
-u16 *gba_screen_pixels = NULL;
+static u16 *gba_screen_pixels = NULL;
 
 #if ENABLE_VRAM_VIEW
 uint8_t vram_pal_id_buffer[(VRAM_VIEW_WIDTH / TILE_WIDTH) * (VRAM_VIEW_HEIGHT / TILE_WIDTH)];
@@ -217,8 +238,8 @@ typedef enum {
     PIXCOPY // Special mode used for sprites, to allow for obj-window drawing
 } rendtype;
 
-s32 affine_reference_x[2];
-s32 affine_reference_y[2];
+static s32 affine_reference_x[2];
+static s32 affine_reference_y[2];
 
 static inline s32 signext28(u32 value)
 {
@@ -1151,9 +1172,19 @@ static const u8 obj_dim_table[3][4][2] = { { { 8, 8 }, { 16, 16 }, { 32, 32 }, {
                                            { { 16, 8 }, { 32, 8 }, { 32, 16 }, { 64, 32 } },
                                            { { 8, 16 }, { 8, 32 }, { 16, 32 }, { 32, 64 } } };
 
-static u8 obj_priority_list[5][DISPLAY_HEIGHT][128];
-static u8 obj_priority_count[5][DISPLAY_HEIGHT];
-static u8 obj_alpha_count[DISPLAY_HEIGHT];
+#if defined(__VITA__) && GPSP_WORKER
+// filled by the main copy before the cores start
+extern u8 obj_priority_list[5][DISPLAY_HEIGHT][128];
+extern u8 obj_priority_count[5][DISPLAY_HEIGHT];
+extern u8 obj_alpha_count[DISPLAY_HEIGHT];
+#else
+extern u8 obj_priority_list[5][DISPLAY_HEIGHT][128];
+extern u8 obj_priority_count[5][DISPLAY_HEIGHT];
+extern u8 obj_alpha_count[DISPLAY_HEIGHT];
+u8 obj_priority_list[5][DISPLAY_HEIGHT][128];
+u8 obj_priority_count[5][DISPLAY_HEIGHT];
+u8 obj_alpha_count[DISPLAY_HEIGHT];
+#endif
 
 typedef struct {
     s32 obj_x, obj_y;
@@ -1632,7 +1663,7 @@ static void render_shadow_line(u32 start, u32 end, stype *scanline, s32 vcount)
     }
 }
 
-template <typename stype, rendtype rdtype> void render_scanline_objs(u32 priority, u32 start, u32 end, void *raw_ptr, const u16 *palptr)
+template <typename stype, rendtype rdtype> static void render_scanline_objs(u32 priority, u32 start, u32 end, void *raw_ptr, const u16 *palptr)
 {
     stype *scanline = (stype *)raw_ptr;
     s32 vcount = read_ioreg(REG_ADDR_VCOUNT);
@@ -1730,7 +1761,7 @@ template <typename stype, rendtype rdtype> void render_scanline_objs(u32 priorit
         render_shadow_line<stype, rdtype>(start, end, scanline, vcount);
 }
 
-int sprite_limit = 0;
+static int sprite_limit = 0;
 
 // Goes through the object list in the OAM (from #127 to #0) and adds objects
 // into a sorted list by priority for the current row.
@@ -1849,8 +1880,8 @@ static void order_obj(u32 video_mode)
     }
 }
 
-u32 layer_order[16];
-u32 layer_count;
+static u32 layer_order[16];
+static u32 layer_count;
 
 // Sorts active BG/OBJ layers and generates an ordered list of layers.
 // Things are drawn back to front, so lowest priority goes first.
@@ -2006,7 +2037,7 @@ template <blendtype bldtype> static void merge_brightness(u32 start, u32 end, u1
 }
 
 // Fills a segment using the backdrop color (in the right mode).
-template <rendtype rdmode, typename dsttype> void fill_line_background(u32 start, u32 end, dsttype *scanline)
+template <rendtype rdmode, typename dsttype> static void fill_line_background(u32 start, u32 end, dsttype *scanline)
 {
     dsttype bgcol = PLTT[0];
     u16 bg_comb = color_flags(5);
@@ -2051,7 +2082,7 @@ static void render_backdrop(u32 start, u32 end, u16 *scanline)
 // Walks the list of layers in visibility order and renders them in the
 // specified mode (taking into consideration the first layer, etc).
 template <rendtype bgmode, rendtype objmode, typename dsttype>
-void tile_render_layers(u32 start, u32 end, dsttype *dst_ptr, u32 enabled_layers)
+static void tile_render_layers(u32 start, u32 end, dsttype *dst_ptr, u32 enabled_layers)
 {
     u32 lnum;
     u32 base_done = 0;
@@ -2528,12 +2559,57 @@ static void port_scene_line(u16 *line, u32 y)
     }
 }
 
-void update_scanline(void)
+static void advance_affine(u32 video_mode, u32 vcount)
+{
+    // Mode 0 does not use any affine params at all.
+    if (video_mode) {
+        // Account for vertical mosaic effect, by correcting affine references.
+        const u32 bgmosv = ((read_ioreg(REG_ADDR_MOSAIC) >> 4) & 0xF) + 1;
+
+        if (read_ioreg(REG_ADDR_BG2CNT) & 0x40) { // Mosaic enabled for this BG
+            if ((vcount % bgmosv) == bgmosv - 1) { // Correct after the last line
+                affine_reference_x[0] += (s16)read_ioreg(REG_ADDR_BG2PB) * bgmosv;
+                affine_reference_y[0] += (s16)read_ioreg(REG_ADDR_BG2PD) * bgmosv;
+            }
+        } else {
+            affine_reference_x[0] += (s16)read_ioreg(REG_ADDR_BG2PB);
+            affine_reference_y[0] += (s16)read_ioreg(REG_ADDR_BG2PD);
+        }
+
+        if (read_ioreg(REG_ADDR_BG3CNT) & 0x40) {
+            if ((vcount % bgmosv) == bgmosv - 1) {
+                affine_reference_x[1] += (s16)read_ioreg(REG_ADDR_BG3PB) * bgmosv;
+                affine_reference_y[1] += (s16)read_ioreg(REG_ADDR_BG3PD) * bgmosv;
+            }
+        } else {
+            affine_reference_x[1] += (s16)read_ioreg(REG_ADDR_BG3PB);
+            affine_reference_y[1] += (s16)read_ioreg(REG_ADDR_BG3PD);
+        }
+    }
+}
+
+static void update_scanline(void)
 {
     u32 pitch = get_screen_pitch();
     u16 dispcnt = read_ioreg(REG_ADDR_DISPCNT);
     u32 vcount = read_ioreg(REG_ADDR_VCOUNT);
+#ifdef __VITA__
+    // object windows use the line after the current one as scratch space, and another core may be drawing
+    // that line: those are drawn in a private buffer (which starts as the old picture, like the real line)
+    static u16 sLine[DISPLAY_WIDTH * 3] __attribute__((aligned(16)));
+    u16 *const real_line = get_screen_pixels() + vcount * pitch;
+    const bool priv = (dispcnt & 0x8000) != 0;
+    static ColorRaw sClipPal[PLTT_SIZE / sizeof(ColorRaw)];
+    u16 *screen_offset = priv ? sLine : real_line;
+    if (priv)
+        memcpy(sLine, real_line, DISPLAY_WIDTH * sizeof(u16));
+    if (gPortTA53Clip) { // changes the palette below, and the recorded one is shared between cores
+        memcpy(sClipPal, PLTT, sizeof(sClipPal));
+        PLTT = sClipPal;
+    }
+#else
     u16 *screen_offset = get_screen_pixels() + (vcount * pitch);
+#endif
     u32 video_mode = dispcnt & 0x07;
 
     u32 port_layers = (dispcnt >> 8) & active_layers[video_mode];
@@ -2589,32 +2665,62 @@ if (vcount >= 160) {
     if (gPortSceneZone && !(dispcnt & 0x80) && gPortBlank <= 0)
         port_scene_line(screen_offset, vcount);
 
-    // Mode 0 does not use any affine params at all.
-    if (video_mode) {
-        // Account for vertical mosaic effect, by correcting affine references.
-        const u32 bgmosv = ((read_ioreg(REG_ADDR_MOSAIC) >> 4) & 0xF) + 1;
+#ifdef __VITA__
+    if (priv)
+        memcpy(real_line, sLine, DISPLAY_WIDTH * sizeof(u16));
+#else
+    advance_affine(video_mode, vcount);
+#endif
+}
 
-        if (read_ioreg(REG_ADDR_BG2CNT) & 0x40) { // Mosaic enabled for this BG
-            if ((vcount % bgmosv) == bgmosv - 1) { // Correct after the last line
-                affine_reference_x[0] += (s16)read_ioreg(REG_ADDR_BG2PB) * bgmosv;
-                affine_reference_y[0] += (s16)read_ioreg(REG_ADDR_BG2PD) * bgmosv;
-            }
-        } else {
-            affine_reference_x[0] += (s16)read_ioreg(REG_ADDR_BG2PB);
-            affine_reference_y[0] += (s16)read_ioreg(REG_ADDR_BG2PD);
-        }
-
-        if (read_ioreg(REG_ADDR_BG3CNT) & 0x40) {
-            if ((vcount % bgmosv) == bgmosv - 1) {
-                affine_reference_x[1] += (s16)read_ioreg(REG_ADDR_BG3PB) * bgmosv;
-                affine_reference_y[1] += (s16)read_ioreg(REG_ADDR_BG3PD) * bgmosv;
-            }
-        } else {
-            affine_reference_x[1] += (s16)read_ioreg(REG_ADDR_BG3PB);
-            affine_reference_y[1] += (s16)read_ioreg(REG_ADDR_BG3PD);
-        }
+#ifdef __VITA__
+#if GPSP_WORKER == 2
+#define DRAW_LINES gpsp_draw_lines2
+#elif GPSP_WORKER == 1
+#define DRAW_LINES gpsp_draw_lines1
+#else
+#define DRAW_LINES gpsp_draw_lines0
+#endif
+extern "C" void DRAW_LINES(u16 *framebuf, int first, int last)
+{
+    gba_screen_pixels = framebuf;
+    for (int i = first; i < last; i++) {
+        PortLineJob *job = &gPortLineJobs[i];
+        sJobRegs = job->regs;
+        sJobPal = job->pal;
+        affine_reference_x[0] = job->ax[0];
+        affine_reference_x[1] = job->ax[1];
+        affine_reference_y[0] = job->ay[0];
+        affine_reference_y[1] = job->ay[1];
+        update_scanline();
     }
 }
+#undef REG_BASE
+#undef PLTT
+#endif
+
+#if !defined(__VITA__) || !GPSP_WORKER
+#ifdef __VITA__
+PortLineJob gPortLineJobs[DISPLAY_HEIGHT];
+static ColorRaw sJobPals[DISPLAY_HEIGHT][PLTT_SIZE / sizeof(ColorRaw)] __attribute__((aligned(16)));
+extern "C" int gPortSkipDraw; // the frame will not be shown: only run the per-line game code
+extern "C" void Vita_DrawLines(u16 *framebuf, int lines);
+
+static bool palette_changed(const ColorRaw *a, const ColorRaw *b)
+{
+    const uint16_t *p = (const uint16_t *)a, *q = (const uint16_t *)b;
+    for (int i = 0; i < PLTT_SIZE / 2; i += 32, p += 32, q += 32) {
+        uint16x8_t d = veorq_u16(vld1q_u16(p), vld1q_u16(q));
+        d = vorrq_u16(d, veorq_u16(vld1q_u16(p + 8), vld1q_u16(q + 8)));
+        d = vorrq_u16(d, veorq_u16(vld1q_u16(p + 16), vld1q_u16(q + 16)));
+        d = vorrq_u16(d, veorq_u16(vld1q_u16(p + 24), vld1q_u16(q + 24)));
+        uint16x4_t e = vorr_u16(vget_low_u16(d), vget_high_u16(d));
+        if (vget_lane_u64(vreinterpret_u64_u16(e), 0) != 0)
+            return true;
+    }
+    return false;
+}
+#endif
 
 PortShadowRaster gPortShRaster;
 extern "C" int Port_WaterLine(void);
@@ -2678,12 +2784,21 @@ void gpsp_draw_frame(u16 *framebuf)
         gPortShRaster.ready = 1;
     }
 
+#ifdef __VITA__
+    ColorRaw *lastPal = NULL;
+    int numPals = 0;
+    sJobRegs = REG_BASE; // this copy's helpers look at the live registers until the cores start
+    sJobPal = PLTT;
+#endif
     gba_screen_pixels = framebuf;
 
     // assume that the oam is only updated once before the frame
     // starts to be drawn
     u32 dispcnt = read_ioreg(REG_ADDR_DISPCNT);
     u32 video_mode = dispcnt & 0x07;
+#ifdef __VITA__
+    if (!gPortSkipDraw)
+#endif
     order_obj(video_mode);
 
     for (i = 0; i < DISPLAY_HEIGHT; i++) {
@@ -2710,7 +2825,24 @@ void gpsp_draw_frame(u16 *framebuf)
             REG_BG3HOFS = gPortBg3LinesLiveOfs[i][0];
             REG_BG3VOFS = gPortBg3LinesLiveOfs[i][1];
         }
+#ifdef __VITA__
+        if (!gPortSkipDraw) {
+            PortLineJob *job = &gPortLineJobs[i];
+            memcpy(job->regs, REG_BASE, JOB_REGS_SIZE);
+            if (lastPal == NULL || palette_changed(lastPal, PLTT)) {
+                lastPal = sJobPals[numPals++];
+                memcpy(lastPal, PLTT, PLTT_SIZE);
+            }
+            job->pal = lastPal;
+            job->ax[0] = affine_reference_x[0];
+            job->ax[1] = affine_reference_x[1];
+            job->ay[0] = affine_reference_y[0];
+            job->ay[1] = affine_reference_y[1];
+        }
+        advance_affine(read_ioreg(REG_ADDR_DISPCNT) & 0x07, i);
+#else
         update_scanline();
+#endif
 
         REG_DISPSTAT |= INTR_FLAG_HBLANK;
 
@@ -2722,6 +2854,13 @@ void gpsp_draw_frame(u16 *framebuf)
         REG_DISPSTAT &= ~INTR_FLAG_HBLANK;
         REG_DISPSTAT &= ~INTR_FLAG_VCOUNT;
     }
+
+#ifdef __VITA__
+    if (!gPortSkipDraw)
+        Vita_DrawLines(framebuf, DISPLAY_HEIGHT);
+    sJobRegs = REG_BASE;
+    sJobPal = PLTT;
+#endif
 
     if (shadowPal) {
         int k;
@@ -2759,5 +2898,6 @@ void gpsp_draw_vram_view(u16 *buffer)
     }
 #endif
 }
+#endif // main copy
 
 #endif

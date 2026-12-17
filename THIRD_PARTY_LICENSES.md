@@ -7,6 +7,7 @@ It is informational and is not legal advice.
 | Component | Where it is used | License |
 |---|---|---|
 | SDL2 2.30.3 | Linked statically into the Windows `.exe` | zlib |
+| SDL2 (the VitaSDK package) | Linked statically into the PS Vita build | zlib |
 | gameplaySP renderer (`src/platform/shared/video/gpsp_renderer.cc`) | Compiled into the `.exe` | GNU GPL v2 or later |
 | LLVM / mingw-w64 runtime (llvm-mingw 20240619, UCRT) | Parts linked into the `.exe` by the compiler | Apache-2.0 with LLVM exceptions; mingw-w64: ZPL / public domain / permissive |
 | pret tools: gbagfx, preproc, scaninc, mid2agb, aif2pcm | Build time only (not in the `.exe`) | MIT (see below) |
@@ -50,6 +51,7 @@ permissive licenses; they are listed in SDL's repository and travel with its sou
     Copyright (C) 2006 Exophase <exophase@gmail.com>
     Copyright (C) 2023 David Guillen Fandos <david@davidgf.net>
     Modified to fit the SA2 codebase (freshollie - 2026)
+    Modified to draw on several CPU cores on the PS Vita (Phantom-StrangerX - December 2026)
 
 ## 2. Compiler runtime (statically linked)
 

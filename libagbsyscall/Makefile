@@ -45,6 +45,10 @@ else ifeq ($(PLATFORM),sdl_psp)
   PSPSDK    := $(PSPDEV)/psp/sdk
   export PATH := $(PSPDEV)/bin:$(PATH)
   PREFIX    := psp-
+else ifeq ($(PLATFORM),sdl_vita)
+  VITASDK ?= /usr/local/vitasdk
+  export PATH := $(VITASDK)/bin:$(PATH)
+  PREFIX := arm-vita-eabi-
 else ifeq ($(PLATFORM),ps2)
   PREFIX := mips64r5900el-ps2-elf-
 else ifneq ($(PLATFORM),sdl)
@@ -94,6 +98,11 @@ ifneq ($(PLATFORM),gba)
       CPPFLAGS += -D CPU_ARCH_X86=1
     else
         CPPFLAGS += -D CPU_ARCH_X86=0
+    endif
+
+    ifeq ($(PLATFORM),sdl_vita)
+        CC1FLAGS += -fno-short-enums -fsigned-char -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
+        ASFLAGS  := -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
     endif
 
     ifeq ($(PLATFORM), sdl)

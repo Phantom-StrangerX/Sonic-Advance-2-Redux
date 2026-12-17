@@ -16,6 +16,13 @@
 #include <pspgu.h>
 #endif
 
+#ifdef __VITA__
+#include <psp2/kernel/processmgr.h>
+#include <psp2/ctrl.h>
+#include <psp2/io/stat.h>
+#include <psp2/power.h>
+#endif
+
 #include <SDL.h>
 #include "platform/port_trace.h"
 #include "task.h"
@@ -122,6 +129,11 @@ u16 Platform_GetKeyInput(void);
 #ifdef _WIN32
 void *Platform_malloc(size_t numBytes) { return HeapAlloc(GetProcessHeap(), HEAP_GENERATE_EXCEPTIONS | HEAP_ZERO_MEMORY, numBytes); }
 void Platform_free(void *ptr) { HeapFree(GetProcessHeap(), 0, ptr); }
+#endif
+
+#ifdef __VITA__
+int _newlib_heap_size_user = 128 * 1024 * 1024;
+unsigned int sceUserMainThreadStackSize = 4 * 1024 * 1024;
 #endif
 
 #ifdef __PSP__
@@ -239,6 +251,15 @@ int main(int argc, char **argv)
 #ifdef __PSP__
     setupPspCallbacks();
 #endif
+#ifdef __VITA__
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
+    sceIoMkdir("ux0:data", 0777);
+    sceIoMkdir("ux0:data/sa2redux", 0777);
+    SDL_SetMainReady();
+#endif
 
     const char *headlessEnv = getenv("HEADLESS");
 
@@ -317,6 +338,8 @@ int main(int argc, char **argv)
 
 #ifdef __PSP__
     sdlWindow = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 480, 272, SDL_WINDOW_SHOWN);
+#elif defined(__VITA__)
+    sdlWindow = SDL_CreateWindow(title, 0, 0, 960, 544, SDL_WINDOW_SHOWN);
 #else
 #if PORT_HAS_OPTIONS
     sdlWindow = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, Port_InitialWindowWidth(),
@@ -397,7 +420,12 @@ int main(int argc, char **argv)
     SDL_RenderSetLogicalSize(vramRenderer, vramWindowWidth, vramWindowHeight);
 #endif
 
+#ifdef __VITA__
+    // the GPU has no use for the GBA's 15-bit layout: SDL would convert every frame to 32 bits on the CPU
+    sdlTexture = SDL_CreateTexture(sdlRenderer, SDL_PIXELFORMAT_BGR565, SDL_TEXTUREACCESS_STREAMING, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+#else
     sdlTexture = SDL_CreateTexture(sdlRenderer, SDL_PIXELFORMAT_ABGR1555, SDL_TEXTUREACCESS_STREAMING, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+#endif
     if (sdlTexture == NULL) {
         fprintf(stderr, "Texture could not be created! SDL_Error: %s\n", SDL_GetError());
         return 1;
@@ -444,6 +472,9 @@ int main(int argc, char **argv)
 }
 
 bool newFrameRequested = FALSE;
+#ifdef __VITA__
+extern int gPortSkipDraw; // vita_threads.c
+#endif
 
 // called every gba frame. we process sdl events and render as many times
 // as vsync needs, then return when a new game frame is needed.
@@ -546,6 +577,10 @@ void VBlankIntrWait(void)
                 }
                 TRACE("k7 stored fa=%d", (int)frameAvailable);
                 if (frameAvailable) {
+#ifdef __VITA__
+                    // behind schedule: another frame follows before anything is shown, so don't draw this one
+                    gPortSkipDraw = (accumulator - dt >= dt);
+#endif
                     VDraw(sdlTexture);
                     TRACE("b vblank");
                     frameAvailable = FALSE;
@@ -646,6 +681,9 @@ void VBlankIntrWait(void)
 #ifdef __PSP__
     sceKernelExitGame();
 #endif
+#ifdef __VITA__
+    sceKernelExitProcess(0);
+#endif
     exit(0);
 #undef HANDLE_VBLANK_INTRS
 }
@@ -687,9 +725,34 @@ static void ReadSaveFile(char *path)
 static void StoreSaveFile()
 {
     if (sSaveFile != NULL) {
+#ifdef __VITA__
+        // the game saves sector by sector and memory cards are slow: write only the blocks that changed
+        enum { BLOCK = 4096 };
+        static u8 *sOnCard = NULL;
+        if (sOnCard == NULL) {
+            sOnCard = malloc(sizeof(FLASH_BASE));
+            fseek(sSaveFile, 0, SEEK_SET);
+            fwrite(FLASH_BASE, 1, sizeof(FLASH_BASE), sSaveFile);
+        } else {
+            for (size_t at = 0; at < sizeof(FLASH_BASE); at += BLOCK) {
+                if (memcmp(sOnCard + at, (u8 *)FLASH_BASE + at, BLOCK) != 0) {
+                    fseek(sSaveFile, at, SEEK_SET);
+                    fwrite((u8 *)FLASH_BASE + at, 1, BLOCK, sSaveFile);
+                }
+            }
+        }
+        if (sOnCard != NULL)
+            memcpy(sOnCard, FLASH_BASE, sizeof(FLASH_BASE));
+#else
         fseek(sSaveFile, 0, SEEK_SET);
         fwrite(FLASH_BASE, 1, sizeof(FLASH_BASE), sSaveFile);
+#endif
         fflush(sSaveFile);
+#ifdef __VITA__
+        // close after every save: the system can end the app at any time (PS button, flat battery)
+        fclose(sSaveFile);
+        sSaveFile = fopen("ux0:data/sa2redux/sa2.sav", "r+b");
+#endif
     }
 }
 
@@ -780,19 +843,26 @@ u32 fullScreenFlags = 0;
 static SDL_DisplayMode sdlDispMode = { 0 };
 
 // PC-only sound effects for the Boss Rush test (mono 48 kHz signed 16-bit), mixed on top of the game audio
-__asm__(".section .rdata,\"dr\"\n"
+#ifdef __ELF__
+#define PORT_RODATA_SECTION ".section .rodata\n.balign 4\n"
+#else
+#define PORT_RODATA_SECTION ".section .rdata,\"dr\"\n"
+#endif
+__asm__(PORT_RODATA_SECTION
         ".global sPortDoorRaw\n"
         "sPortDoorRaw:\n"
         ".incbin \"data/port/door.raw\"\n"
         ".global sPortDoorRawEnd\n"
         "sPortDoorRawEnd:\n"
         ".byte 0\n"
+        ".balign 4\n"
         ".global sPortTapeRaw\n"
         "sPortTapeRaw:\n"
         ".incbin \"data/port/tape.raw\"\n"
         ".global sPortTapeRawEnd\n"
         "sPortTapeRawEnd:\n"
         ".byte 0\n"
+        ".balign 4\n"
         ".global sPortShadowRaw\n"
         "sPortShadowRaw:\n"
         ".incbin \"data/port/shadow.raw\"\n"
@@ -896,9 +966,101 @@ void Platform_QueueAudio(const s16 *data, uint32_t bytesCount)
     // printf("Queueing %d\n, QueueSize %d\n", bytesCount, SDL_GetQueuedAudioSize(1));
 }
 
+#ifdef __VITA__
+static const struct {
+    unsigned ctrl;
+    int button;
+} sVitaPad[] = {
+    { SCE_CTRL_CROSS, SDL_CONTROLLER_BUTTON_A },
+    { SCE_CTRL_CIRCLE, SDL_CONTROLLER_BUTTON_B },
+    { SCE_CTRL_SQUARE, SDL_CONTROLLER_BUTTON_X },
+    { SCE_CTRL_TRIANGLE, SDL_CONTROLLER_BUTTON_Y },
+    { SCE_CTRL_LTRIGGER, SDL_CONTROLLER_BUTTON_LEFTSHOULDER },
+    { SCE_CTRL_RTRIGGER, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER },
+    { SCE_CTRL_START, SDL_CONTROLLER_BUTTON_START },
+    { SCE_CTRL_SELECT, SDL_CONTROLLER_BUTTON_BACK },
+    { SCE_CTRL_UP, SDL_CONTROLLER_BUTTON_DPAD_UP },
+    { SCE_CTRL_DOWN, SDL_CONTROLLER_BUTTON_DPAD_DOWN },
+    { SCE_CTRL_LEFT, SDL_CONTROLLER_BUTTON_DPAD_LEFT },
+    { SCE_CTRL_RIGHT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT },
+};
+
+// The left stick as D-pad directions. It has to be pushed further to start than to keep going, so a
+// wobbling stick does not flicker; a small slant while running does not count as a diagonal.
+static unsigned VitaStick(int lx, int ly)
+{
+    static bool active = false;
+    int x = lx - 128, y = ly - 128, ax = abs(x), ay = abs(y), big = ax > ay ? ax : ay;
+    unsigned d = 0;
+
+    active = big >= (active ? 40 : 56);
+    if (!active)
+        return 0;
+    if (ax * 2 >= ay)
+        d |= x < 0 ? SCE_CTRL_LEFT : SCE_CTRL_RIGHT;
+    if (ay * 2 >= ax)
+        d |= y < 0 ? SCE_CTRL_UP : SCE_CTRL_DOWN;
+    return d;
+}
+
+// The state is rebuilt from the hardware every time, so nothing can be lost or get stuck.
+static void PollVitaPad(void)
+{
+    static unsigned prev = 0;
+    static unsigned ignore = 0; // pressed in the menu: not for the game until released
+    static bool ready = false;
+    SceCtrlData pad;
+    unsigned held, pressed;
+    u16 now = 0;
+
+    if (!ready) {
+        sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+        ready = true;
+    }
+    if (sceCtrlPeekBufferPositive(0, &pad, 1) < 0)
+        return;
+
+    {
+        const unsigned stick = VitaStick(pad.lx, pad.ly);
+        held = pad.buttons;
+        // a direction on the D-pad wins over the stick
+        if (!(held & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT | SCE_CTRL_UP | SCE_CTRL_DOWN)))
+            held |= stick;
+    }
+    pressed = held & ~prev;
+    prev = held;
+    ignore &= held;
+
+    for (size_t i = 0; i < sizeof(sVitaPad) / sizeof(sVitaPad[0]); i++) {
+        const unsigned bit = sVitaPad[i].ctrl;
+        const int btn = sVitaPad[i].button;
+        u16 mask = Port_PadMask(btn);
+
+        if (mask == 0 && btn == SDL_CONTROLLER_BUTTON_X)
+            mask = B_BUTTON; // Square attacks too, unless it is bound to something
+        if (pressed & bit) {
+            if (Port_MenuIsOpen()) {
+                ignore |= bit;
+                Port_MenuPadButton(btn);
+            } else if (mask == 0 && btn == SDL_CONTROLLER_BUTTON_Y) {
+                ignore |= bit;
+                Port_OpenOptionsMenu();
+            }
+        }
+        if ((held & bit) && !(ignore & bit))
+            now |= mask;
+    }
+    padKeys = now;
+}
+#endif
+
 void ProcessSDLEvents(void)
 {
     SDL_Event event;
+
+#ifdef __VITA__
+    PollVitaPad();
+#endif
 
     while (SDL_PollEvent(&event)) {
         SDL_Keycode keyCode = event.key.keysym.sym;
@@ -1010,7 +1172,7 @@ void ProcessSDLEvents(void)
                     }
                 }
                 break;
-#if PORT_HAS_OPTIONS
+#if PORT_HAS_OPTIONS && !defined(__VITA__) // the Vita reads its controls in PollVitaPad
             case SDL_CONTROLLERDEVICEADDED:
                 if (sController == NULL)
                     sController = SDL_GameControllerOpen(event.cdevice.which);
@@ -1165,6 +1327,26 @@ void VramDraw(SDL_Texture *texture)
 }
 #endif
 
+#ifdef __VITA__
+extern u16 *gVitaTex; // vita_threads.c: where the cores put the converted lines as they finish them
+extern int gVitaTexPitch;
+void Vita_ConvertLines(const u16 *framebuf, int first, int last);
+
+// with a colour filter on, the picture is converted after the filter has run
+static void UploadFiltered(SDL_Texture *texture, const u16 *src)
+{
+    void *pixels;
+    int pitch;
+    if (SDL_LockTexture(texture, NULL, &pixels, &pitch) != 0)
+        return;
+    gVitaTex = (u16 *)pixels;
+    gVitaTexPitch = pitch;
+    Vita_ConvertLines(src, 0, DISPLAY_HEIGHT);
+    gVitaTex = NULL;
+    SDL_UnlockTexture(texture);
+}
+#endif
+
 void VDraw(SDL_Texture *texture)
 {
 #if PORT_HAS_OPTIONS
@@ -1172,9 +1354,28 @@ void VDraw(SDL_Texture *texture)
     Port_ShadowPrepare();
     Port_PreDraw();
 #endif
+#ifdef __VITA__
+    void *texPixels = NULL;
+    if (!gPortSkipDraw && SDL_LockTexture(texture, NULL, &texPixels, &gVitaTexPitch) == 0)
+        gVitaTex = (u16 *)texPixels;
+#endif
     gpsp_draw_frame(gameImage);
+#ifdef __VITA__
+    if (gVitaTex != NULL) {
+        gVitaTex = NULL;
+        SDL_UnlockTexture(texture);
+    }
+#endif
 #if PORT_HAS_OPTIONS
+#ifdef __VITA__
+    if (!gPortSkipDraw) {
+        const u16 *shown = Port_ProcessFrame(gameImage);
+        if (shown != gameImage)
+            UploadFiltered(texture, shown);
+    }
+#else
     SDL_UpdateTexture(texture, NULL, Port_ProcessFrame(gameImage), DISPLAY_WIDTH * sizeof(Uint16));
+#endif
     Port_FrameTick();
 #else
     SDL_UpdateTexture(texture, NULL, gameImage, DISPLAY_WIDTH * sizeof(Uint16));

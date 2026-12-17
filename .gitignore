@@ -535,3 +535,7 @@ redux_src_test.zip
 !/tools/aif2pcm/aif2pcm.exe
 !/tools/mid2agb/mid2agb.exe
 !/tools/gbafix/gbafix.exe
+
+# PS Vita build
+*.vpk
+/tools/redux_extract/redux_extract
